@@ -1,6 +1,7 @@
+---
 name: Publish and deploy Docker image
 
-on:
+"on":
   push:
     branches:
       - main
@@ -51,53 +52,56 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # The stack is deployed on the vortex host through the self-hosted runner on
-  # vortexservers. The runner invokes the host deploy wrapper directly via
-  # limited sudo: no tailnet join and no SSH deploy keys. The stack is named
-  # after this application.
+  # The gateway hop: a GitHub-hosted runner joins the tailnet, then asks the
+  # deploy gateway to pull and recreate the stack on its host. The gateway
+  # validates the host and stack itself and supplies the deploy source
+  # credential when it forwards the request, so this repository holds only the
+  # gateway key and never the deploy seat's key or address.
+  #
+  # The target is the same host and stack this repository deployed before:
+  # vortex's `vortex-server-maintenance-notification-agent` stack.
+  #
+  # IMPORTANT: the gateway's current allowlists are
+  #   hosts:  mgmt rossmoney photos media storage paseo
+  #   stacks: the fleet's Ansible-managed stack names
+  # Neither `vortex` nor `vortex-server-maintenance-notification-agent` is on
+  # them, so the gateway will refuse this request until the infrastructure
+  # change named in the pull request lands. Do not guess a nearby fleet name:
+  # this application belongs to the separate vortex host.
   deploy:
     name: Deploy the notification agent
     needs: publish
     if: github.ref == 'refs/heads/main'
-    runs-on:
-      - self-hosted
-      - linux
-      - X64
-      - vortexservers
+    runs-on: ubuntu-latest
+    environment: production
     timeout-minutes: 30
 
     steps:
-      - name: Validate the deploy inputs
-        env:
-          STACKS: vortex-server-maintenance-notification-agent
-          ACTION: deploy
-        run: |
-          set -euo pipefail
-          case "$ACTION" in
-            deploy|restart) ;;
-            *)
-              echo "::error::action must be deploy or restart"
-              exit 1
-              ;;
-          esac
-          [[ -n "$STACKS" ]] || {
-            echo "::error::stacks must not be empty"
-            exit 1
-          }
-          IFS=',' read -r -a stack_list <<< "$STACKS"
-          for stack in "${stack_list[@]}"; do
-            if [[ ! "$stack" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
-              echo "::error::invalid stack name '$stack'; names must match ^[a-z0-9][a-z0-9-]*$"
-              exit 1
-            fi
-          done
-          echo "Validated: stacks=$STACKS action=$ACTION"
+      - name: Join the tailnet
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TS_AUTHKEY }}
+          hostname: gh-server-maint-notif-${{ github.run_id }}
 
-      - name: Deploy the stack on vortex
+      - name: Install the gateway key and its pinned host key
         env:
-          STACKS: vortex-server-maintenance-notification-agent
-          ACTION: deploy
+          GATEWAY_KEY: ${{ secrets.DEPLOY_GATEWAY_SSH_KEY }}
+          GATEWAY_HOST_KEY: ${{ secrets.DEPLOY_GATEWAY_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          echo "Running: sudo /usr/local/bin/vortex-deploy $STACKS $ACTION"
-          sudo /usr/local/bin/vortex-deploy "$STACKS" "$ACTION"
+          install -d -m 0700 "$HOME/.ssh"
+          printf '%s\n' "$GATEWAY_KEY" > "$HOME/.ssh/gateway"
+          chmod 0600 "$HOME/.ssh/gateway"
+          printf '%s\n' "$GATEWAY_HOST_KEY" > "$HOME/.ssh/gateway_known_hosts"
+          chmod 0600 "$HOME/.ssh/gateway_known_hosts"
+
+      - name: Ask the deploy gateway to deploy
+        run: |
+          set -euo pipefail
+          ssh -i "$HOME/.ssh/gateway" \
+            -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/gateway_known_hosts" \
+            -o ConnectTimeout=30 \
+            deploy-hop@deploy-gateway.tail81cbd2.ts.net \
+            "deploy vortex vortex-server-maintenance-notification-agent"
