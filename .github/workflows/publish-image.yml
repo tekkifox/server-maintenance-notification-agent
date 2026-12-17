@@ -54,15 +54,15 @@ jobs:
 
   # The stack is owned by Ansible on the vortex host and lives at
   # /home/ross/stacks/vortex-server-maintenance-notification-agent. The deploy
-  # job asks the deploy gateway over the tailnet to pull and recreate the named
-  # stack on the named host. The gateway validates the host and stack and
-  # supplies the deploy source credential when it forwards the request; this
-  # repository holds only its gateway key, never a deploy-seat key, a deploy
-  # source token, or a sudo path on vortex.
+  # job asks the deploy seat over the tailnet to pull and recreate the named
+  # stack on the named host, through the seat's deploy-hop forced command. The
+  # seat validates the host and stack and supplies the deploy source
+  # credential; this repository holds only its deploy-seat key, never a
+  # gateway key, a deploy source token, or a sudo path on vortex.
   #
   # The runner is GitHub-hosted: it joins the tailnet with a reusable ephemeral
-  # auth key and authenticates to the gateway with its own key plus the pinned
-  # gateway host key. There is no accept-new and no root SSH from a runner.
+  # auth key and authenticates to the deploy seat with its own key plus the
+  # pinned seat host key. There is no accept-new and no root SSH from a runner.
   deploy:
     name: Deploy the notification agent
     needs: publish
@@ -78,29 +78,30 @@ jobs:
           authkey: ${{ secrets.TS_AUTHKEY }}
           hostname: gh-notify-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Install the gateway key and its pinned host key
+      - name: Install the deploy-seat key and its pinned host key
         env:
-          GATEWAY_KEY: ${{ secrets.DEPLOY_GATEWAY_SSH_KEY }}
-          GATEWAY_HOST_KEY: ${{ secrets.DEPLOY_GATEWAY_KNOWN_HOSTS }}
+          SEAT_KEY: ${{ secrets.DEPLOY_SEAT_SSH_KEY }}
+          SEAT_HOST_KEY: ${{ secrets.DEPLOY_SEAT_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
           install -d -m 0700 "$HOME/.ssh"
-          printf '%s\n' "$GATEWAY_KEY" > "$HOME/.ssh/gateway"
-          chmod 0600 "$HOME/.ssh/gateway"
-          host_key_file="$HOME/.ssh/gateway_known_hosts"
-          printf '%s\n' "$GATEWAY_HOST_KEY" > "$host_key_file"
+          printf '%s\n' "$SEAT_KEY" > "$HOME/.ssh/seat"
+          chmod 0600 "$HOME/.ssh/seat"
+          host_key_file="$HOME/.ssh/seat_known_hosts"
+          printf '%s\n' "$SEAT_HOST_KEY" > "$host_key_file"
           chmod 0600 "$host_key_file"
 
-      - name: Ask the deploy gateway to deploy
+      - name: Ask the deploy seat to deploy
         env:
           TARGET_HOST: vortex
           TARGET_STACKS: vortex-server-maintenance-notification-agent
         run: |
           set -euo pipefail
-          ssh -T -i "$HOME/.ssh/gateway" \
+          ssh -T -i "$HOME/.ssh/seat" \
             -o IdentitiesOnly=yes -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$HOME/.ssh/gateway_known_hosts" \
+            -o UserKnownHostsFile="$HOME/.ssh/seat_known_hosts" \
             -o ConnectTimeout=30 \
-            deploy-hop@deploy-gateway.tail81cbd2.ts.net \
+            -p 32 \
+            deploy-hop@deploy-seat.tail81cbd2.ts.net \
             "deploy $TARGET_HOST $TARGET_STACKS"
