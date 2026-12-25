@@ -55,10 +55,11 @@ jobs:
   # The stack is owned by Ansible on the vortex host and lives at
   # /home/ross/stacks/vortex-server-maintenance-notification-agent. The deploy
   # job runs on the self-hosted GitHub Actions runner on vortex and calls the
-  # local deploy seat wrapper (/usr/local/bin/vortex-deploy) with passwordless
-  # sudo, using no SSH, no tailnet, and no repository secrets. The deploy seat
-  # pulls the new image and recreates only the named stack on vortex, supplying
-  # the deploy source credential itself.
+  # collection's host wrapper directly:
+  #   fleet-deploy vortex vortex-server-maintenance-notification-agent deploy
+  # under passwordless sudo, using no SSH, no tailnet, and no repository
+  # secrets. The deploy seat pulls the new image and recreates only the named
+  # stack on vortex, supplying the deploy source credential itself.
   deploy:
     name: Deploy the notification agent
     needs: publish
@@ -71,5 +72,5 @@ jobs:
       - name: Deploy through the local deploy seat
         run: |
           set -euo pipefail
-          sudo -n /usr/local/bin/vortex-deploy \
-            vortex-server-maintenance-notification-agent deploy
+          sudo -n /usr/local/bin/fleet-deploy \
+            vortex vortex-server-maintenance-notification-agent deploy
