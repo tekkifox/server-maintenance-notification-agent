@@ -221,7 +221,7 @@ The old `/v1/console/broadcast` path is still accepted as an alias.
 
 Build and run with Docker using the provided image or compose files.
 
-The `vortex-server-maintenance-notification-agent` stack is Ansible-owned on the `vortex` host and lives at `/home/ross/stacks/vortex-server-maintenance-notification-agent`. A push to `main` publishes a new image and then deploys it through the fleet deploy gateway: a GitHub-hosted runner joins the tailnet, authenticates to the gateway hop with this repository's gateway key, and asks it to deploy that stack on `vortex`. The gateway validates the host and stack and forwards the request to the deploy seat, which pulls the new image and recreates only that stack. This repository holds no deploy key or sudo path on `vortex`.
+The `vortex-server-maintenance-notification-agent` stack is Ansible-owned on the `vortex` host and lives at `/home/ross/stacks/vortex-server-maintenance-notification-agent`. A push to `main` publishes a new image and then deploys it from the self-hosted GitHub Actions runner on `vortex`: the job calls the local deploy seat (`sudo -n /usr/local/bin/vortex-deploy vortex-server-maintenance-notification-agent deploy`), which pulls the new image and recreates only that stack. The job uses no SSH, no tailnet, and no repository secrets.
 
 Provide a `stack.env` file next to the compose file with the same values you would normally place in `.env`.
 
