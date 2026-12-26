@@ -69,11 +69,11 @@ jobs:
   # ansible/files/stacks/vortex/vortex-server-maintenance-notification-agent.
   # The deploy job runs on the self-hosted GitHub Actions runner on vortex and
   # uses the repository secret VORTEX_IAC_TOKEN (a GitLab token for project
-  # 90586059) to:
-  #   1. update the digest pin in that stack's compose.yaml and in
-  #      ansible/tests/test_converge_and_pins.py, committing both to main;
-  #   2. start the vortex stacks converge pipeline and wait for its
-  #      converge_vortex job to finish.
+  # 90586059) to update the digest pin in that stack's compose.yaml and in
+  # ansible/tests/test_converge_and_pins.py, committing both to main. It then
+  # runs the existing single-stack deploy (fleet-deploy under passwordless
+  # sudo), which syncs the stack's plain compose file from the updated main and
+  # pulls/recreates only this stack on vortex. No SSH and no tailnet are used.
   deploy:
     name: Deploy the notification agent
     needs: publish
@@ -83,7 +83,7 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - name: Pin image digest and converge vortex stack
+      - name: Pin image digest in vortexservers_iac
         env:
           DIGEST: ${{ needs.publish.outputs.digest }}
           VORTEX_IAC_TOKEN: ${{ secrets.VORTEX_IAC_TOKEN }}
@@ -94,7 +94,6 @@ jobs:
           import os
           import re
           import sys
-          import time
           import urllib.error
           import urllib.parse
           import urllib.request
@@ -104,7 +103,6 @@ jobs:
           COMPOSE_PATH = "ansible/files/stacks/vortex/vortex-server-maintenance-notification-agent/compose.yaml"
           TEST_PATH = "ansible/tests/test_converge_and_pins.py"
           DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-          WAIT_SECONDS = 25 * 60
 
           token = os.environ.get("VORTEX_IAC_TOKEN", "")
           digest = os.environ.get("DIGEST", "")
@@ -219,84 +217,10 @@ jobs:
               },
           )
           print("Committed digest pin to main: " + str(commit.get("web_url", commit.get("id", ""))))
-
-          pipeline = api(
-              "POST",
-              "/pipeline",
-              body={
-                  "ref": "main",
-                  "inputs": {
-                      "pipeline_kind": "converge",
-                      "converge_host": "vortex",
-                      "converge_mode": "stacks",
-                      "converge_ref": "main",
-                      "allow_non_main": "false",
-                  },
-              },
-          )
-          pipeline_id = pipeline.get("id")
-          if not isinstance(pipeline_id, int):
-              fail("unexpected pipeline response: " + json.dumps(pipeline))
-          print("Started vortex stacks converge pipeline " + str(pipeline_id) + ": " + str(pipeline.get("web_url", "")))
-
-          deadline = time.monotonic() + WAIT_SECONDS
-
-          job = None
-          last_job_status = None
-          while time.monotonic() < deadline:
-              jobs = api("GET", "/pipelines/" + str(pipeline_id) + "/jobs?per_page=100")
-              if isinstance(jobs, list):
-                  match = next((item for item in jobs if item.get("name") == "converge_vortex"), None)
-                  if match is not None:
-                      status = match.get("status")
-                      if status in ("manual", "created"):
-                          job = match
-                          break
-                      if status in ("failed", "canceled", "cancelled", "skipped", "success"):
-                          fail(
-                              "converge_vortex job is already "
-                              + str(status)
-                              + ": "
-                              + str(match.get("web_url", ""))
-                          )
-                      if status != last_job_status:
-                          print("Waiting for converge_vortex job to become playable (status: " + str(status) + ")")
-                          last_job_status = status
-              time.sleep(10)
-
-          if job is None:
-              fail("timed out waiting for the converge_vortex job in pipeline " + str(pipeline_id))
-
-          job_id = job.get("id")
-          played = api("POST", "/jobs/" + str(job_id) + "/play")
-          print("Played converge_vortex job " + str(job_id) + ": " + str(played.get("web_url", job.get("web_url", ""))))
-
-          last_status = None
-          while time.monotonic() < deadline:
-              job_state = api("GET", "/jobs/" + str(job_id))
-              status = job_state.get("status")
-              if status != last_status:
-                  print("converge_vortex status: " + str(status))
-                  last_status = status
-              if status == "success":
-                  print("converge_vortex succeeded: " + str(job_state.get("web_url", "")))
-                  sys.exit(0)
-              if status in ("failed", "canceled", "cancelled", "skipped"):
-                  print(
-                      "error: converge_vortex ended with status "
-                      + str(status)
-                      + ": "
-                      + str(job_state.get("web_url", "")),
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
-              time.sleep(10)
-
-          fail(
-              "timed out after 25 minutes waiting for converge_vortex job "
-              + str(job_id)
-              + " (last status: "
-              + str(last_status)
-              + ")"
-          )
           PY
+
+      - name: Deploy through the local deploy seat
+        run: |
+          set -euo pipefail
+          sudo -n /usr/local/bin/fleet-deploy \
+            vortex vortex-server-maintenance-notification-agent deploy
