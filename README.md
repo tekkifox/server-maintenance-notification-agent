@@ -221,7 +221,7 @@ The old `/v1/console/broadcast` path is still accepted as an alias.
 
 Build and run with Docker using the provided image or compose files.
 
-The `vortex-server-maintenance-notification-agent` stack is Ansible-owned on the `vortex` host and lives at `/home/ross/stacks/vortex-server-maintenance-notification-agent`. A push to `main` publishes a new image and then deploys it from the self-hosted GitHub Actions runner on `vortex`: the job calls the local deploy seat (`sudo -n /usr/local/bin/fleet-deploy vortex vortex-server-maintenance-notification-agent deploy`), which pulls the new image and recreates only that stack. The job uses no SSH, no tailnet, and no repository secrets.
+The `vortex-server-maintenance-notification-agent` stack is owned by Ansible in the `vortexservers_iac` GitLab project (project 90586059) at `ansible/files/stacks/vortex/vortex-server-maintenance-notification-agent`. A push to `main` publishes a new image and then runs the deploy job on the self-hosted GitHub Actions runner on `vortex`: using the repository secret `VORTEX_IAC_TOKEN` (a GitLab token for project 90586059), the job pins the new image digest in that stack's `compose.yaml` and `ansible/tests/test_converge_and_pins.py`, commits both files to `main`, and starts the `vortex` stacks converge pipeline. The job uses no SSH and no tailnet.
 
 Provide a `stack.env` file next to the compose file with the same values you would normally place in `.env`.
 

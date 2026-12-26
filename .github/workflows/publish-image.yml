@@ -16,6 +16,8 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
 
     steps:
       - name: Check out repository
@@ -42,6 +44,7 @@ jobs:
             type=ref,event=tag
 
       - name: Build and push image
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -52,14 +55,25 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # The stack is owned by Ansible on the vortex host and lives at
-  # /home/ross/stacks/vortex-server-maintenance-notification-agent. The deploy
-  # job runs on the self-hosted GitHub Actions runner on vortex and calls the
-  # collection's host wrapper directly:
-  #   fleet-deploy vortex vortex-server-maintenance-notification-agent deploy
-  # under passwordless sudo, using no SSH, no tailnet, and no repository
-  # secrets. The deploy seat pulls the new image and recreates only the named
-  # stack on vortex, supplying the deploy source credential itself.
+      - name: Validate image digest
+        run: |
+          set -euo pipefail
+          digest='${{ steps.build.outputs.digest }}'
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid image digest: $digest" >&2
+            exit 1
+          fi
+
+  # The stack is owned by Ansible in the vortexservers_iac GitLab project
+  # (project 90586059) at
+  # ansible/files/stacks/vortex/vortex-server-maintenance-notification-agent.
+  # The deploy job runs on the self-hosted GitHub Actions runner on vortex and
+  # uses the repository secret VORTEX_IAC_TOKEN (a GitLab token for project
+  # 90586059) to:
+  #   1. update the digest pin in that stack's compose.yaml and in
+  #      ansible/tests/test_converge_and_pins.py, committing both to main;
+  #   2. start the vortex stacks converge pipeline and wait for its
+  #      converge_vortex job to finish.
   deploy:
     name: Deploy the notification agent
     needs: publish
@@ -69,8 +83,220 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - name: Deploy through the local deploy seat
+      - name: Pin image digest and converge vortex stack
+        env:
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          VORTEX_IAC_TOKEN: ${{ secrets.VORTEX_IAC_TOKEN }}
         run: |
           set -euo pipefail
-          sudo -n /usr/local/bin/fleet-deploy \
-            vortex vortex-server-maintenance-notification-agent deploy
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          API = "https://gitlab.com/api/v4/projects/90586059"
+          IMAGE = "ghcr.io/tekkifox/server-maintenance-notification-agent"
+          COMPOSE_PATH = "ansible/files/stacks/vortex/vortex-server-maintenance-notification-agent/compose.yaml"
+          TEST_PATH = "ansible/tests/test_converge_and_pins.py"
+          DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+          WAIT_SECONDS = 25 * 60
+
+          token = os.environ.get("VORTEX_IAC_TOKEN", "")
+          digest = os.environ.get("DIGEST", "")
+
+
+          def fail(message):
+              print("error: " + message, file=sys.stderr)
+              sys.exit(1)
+
+
+          if not token:
+              fail("VORTEX_IAC_TOKEN repository secret is not set")
+          if not DIGEST_RE.fullmatch(digest):
+              fail("DIGEST is malformed: expected sha256:<64 lowercase hex characters>, got " + repr(digest))
+
+
+          def api(method, path, body=None, raw=False):
+              headers = {"PRIVATE-TOKEN": token}
+              data = None
+              if body is not None:
+                  data = json.dumps(body).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(API + path, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      payload = resp.read()
+              except urllib.error.HTTPError as exc:
+                  detail = exc.read().decode("utf-8", "replace").strip()
+                  fail("GitLab API " + method + " " + path + " failed with HTTP " + str(exc.code) + ": " + detail[:500])
+              except urllib.error.URLError as exc:
+                  fail("GitLab API " + method + " " + path + " failed: " + str(exc.reason))
+              if raw:
+                  return payload.decode("utf-8")
+              if not payload:
+                  return None
+              try:
+                  return json.loads(payload.decode("utf-8"))
+              except json.JSONDecodeError as exc:
+                  fail("GitLab API " + method + " " + path + " returned invalid JSON: " + str(exc))
+
+
+          def raw_file(path, ref="main"):
+              quoted = urllib.parse.quote(path, safe="")
+              return api("GET", "/repository/files/" + quoted + "/raw?ref=" + ref, raw=True)
+
+
+          compose = raw_file(COMPOSE_PATH)
+          tests = raw_file(TEST_PATH)
+
+          if digest in compose and digest in tests:
+              print("pin is current: both " + COMPOSE_PATH + " and " + TEST_PATH + " already contain " + digest)
+              sys.exit(0)
+
+          digest_hex = digest.split(":", 1)[1]
+
+          compose_re = re.compile(
+              r"^([ \t]*image:[ \t]*[\"']?"
+              + re.escape(IMAGE)
+              + r":latest@sha256:)([0-9a-f]{64})([\"']?[ \t]*(?:#.*)?)$",
+              re.MULTILINE,
+          )
+          test_re = re.compile(
+              r"([\"']" + re.escape(IMAGE) + r"[\"'][ \t]*:[ \t]*[\"'])(sha256:[0-9a-f]{64})([\"'])"
+          )
+
+          compose_matches = compose_re.findall(compose)
+          test_matches = test_re.findall(tests)
+          if len(compose_matches) != 1:
+              fail(
+                  "expected exactly 1 compose image digest pin for "
+                  + IMAGE
+                  + " in "
+                  + COMPOSE_PATH
+                  + ", found "
+                  + str(len(compose_matches))
+              )
+          if len(test_matches) != 1:
+              fail(
+                  "expected exactly 1 converge pin test entry for "
+                  + IMAGE
+                  + " in "
+                  + TEST_PATH
+                  + ", found "
+                  + str(len(test_matches))
+              )
+
+          new_compose, compose_count = compose_re.subn(
+              lambda m: m.group(1) + digest_hex + m.group(3), compose
+          )
+          new_tests, test_count = test_re.subn(
+              lambda m: m.group(1) + digest + m.group(3), tests
+          )
+          if compose_count != 1 or test_count != 1:
+              fail(
+                  "unexpected replacement count: compose="
+                  + str(compose_count)
+                  + " test="
+                  + str(test_count)
+              )
+
+          short_digest = digest_hex[:12]
+          commit = api(
+              "POST",
+              "/repository/commits",
+              body={
+                  "branch": "main",
+                  "commit_message": "ci: pin server-maintenance-notification-agent to " + short_digest,
+                  "actions": [
+                      {"action": "update", "file_path": COMPOSE_PATH, "content": new_compose},
+                      {"action": "update", "file_path": TEST_PATH, "content": new_tests},
+                  ],
+              },
+          )
+          print("Committed digest pin to main: " + str(commit.get("web_url", commit.get("id", ""))))
+
+          pipeline = api(
+              "POST",
+              "/pipeline",
+              body={
+                  "ref": "main",
+                  "inputs": {
+                      "pipeline_kind": "converge",
+                      "converge_host": "vortex",
+                      "converge_mode": "stacks",
+                      "converge_ref": "main",
+                      "allow_non_main": "false",
+                  },
+              },
+          )
+          pipeline_id = pipeline.get("id")
+          if not isinstance(pipeline_id, int):
+              fail("unexpected pipeline response: " + json.dumps(pipeline))
+          print("Started vortex stacks converge pipeline " + str(pipeline_id) + ": " + str(pipeline.get("web_url", "")))
+
+          deadline = time.monotonic() + WAIT_SECONDS
+
+          job = None
+          last_job_status = None
+          while time.monotonic() < deadline:
+              jobs = api("GET", "/pipelines/" + str(pipeline_id) + "/jobs?per_page=100")
+              if isinstance(jobs, list):
+                  match = next((item for item in jobs if item.get("name") == "converge_vortex"), None)
+                  if match is not None:
+                      status = match.get("status")
+                      if status in ("manual", "created"):
+                          job = match
+                          break
+                      if status in ("failed", "canceled", "cancelled", "skipped", "success"):
+                          fail(
+                              "converge_vortex job is already "
+                              + str(status)
+                              + ": "
+                              + str(match.get("web_url", ""))
+                          )
+                      if status != last_job_status:
+                          print("Waiting for converge_vortex job to become playable (status: " + str(status) + ")")
+                          last_job_status = status
+              time.sleep(10)
+
+          if job is None:
+              fail("timed out waiting for the converge_vortex job in pipeline " + str(pipeline_id))
+
+          job_id = job.get("id")
+          played = api("POST", "/jobs/" + str(job_id) + "/play")
+          print("Played converge_vortex job " + str(job_id) + ": " + str(played.get("web_url", job.get("web_url", ""))))
+
+          last_status = None
+          while time.monotonic() < deadline:
+              job_state = api("GET", "/jobs/" + str(job_id))
+              status = job_state.get("status")
+              if status != last_status:
+                  print("converge_vortex status: " + str(status))
+                  last_status = status
+              if status == "success":
+                  print("converge_vortex succeeded: " + str(job_state.get("web_url", "")))
+                  sys.exit(0)
+              if status in ("failed", "canceled", "cancelled", "skipped"):
+                  print(
+                      "error: converge_vortex ended with status "
+                      + str(status)
+                      + ": "
+                      + str(job_state.get("web_url", "")),
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              time.sleep(10)
+
+          fail(
+              "timed out after 25 minutes waiting for converge_vortex job "
+              + str(job_id)
+              + " (last status: "
+              + str(last_status)
+              + ")"
+          )
+          PY
